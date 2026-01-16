@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,height=device-height,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Direction Task (QQ Ultra Compatible)</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+  body{
+    touch-action: manipulation;
+    -webkit-user-select:none; user-select:none;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Arial,sans-serif;
+  }
+  #info{
+    position:fixed;left:10px;top:10px;z-index:10;
+    color:#fff;font-size:16px;white-space:pre-line;
+    background:rgba(0,0,0,.35);padding:8px 10px;border-radius:10px;
+    pointer-events:none;
+  }
+  #overlay{
+    position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    color:#fff;text-align:center;white-space:pre-line;
+    padding:20px;font-size:20px;line-height:1.6;
+    z-index:5;
+  }
+  #overlay .big{font-size:64px;line-height:1;margin-bottom:14px;}
+  canvas{position:fixed;inset:0;z-index:1;}
+</style>
+</head>
+<body>
+<div id="info">未开始</div>
+<div id="overlay">
+  <div>
+    <div class="big">＋</div>
+    <div id="overlayText">点一下屏幕开始（会先问 pid）</div>
+    <div style="opacity:.75;font-size:14px;margin-top:12px;">
+      每个Trial：按住十字附近 → 移动超过阈值开始记录 → 中心↔目标往返 8 次<br/>
+      前2个Trial为 baseline：left / right
+    </div>
+  </div>
+</div>
+<canvas id="c"></canvas>
+
+<script>
+(() => {
+  // ===== 参数 =====
+  const TOTAL_TRIALS = 10;            // 2 baseline + 8 regular
+  const CYCLES_PER_TRIAL = 8;         // 中心->目标->中心 = 1 次
+  const START_RADIUS_PX = 110;
+  const MOVE_THRESHOLD_PX = 18;
+  const TARGET_RADIUS_PX = 55;
+  const SAMPLE_HZ = 60;
+  const MIN_POINTS = 30;
+
+  const CENTER_NORM = {x:0.50, y:0.50};
+  const LEFT_TARGET_NORM  = {x:0.20, y:0.50};
+  const RIGHT_TARGET_NORM = {x:0.80, y:0.50};
+
+  // ===== DOM/Canvas =====
+  const infoEl = document.getElementById('info');
+  const overlay = document.getElementById('overlay');
+  const overlayText = document.getElementById('overlayText');
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W=innerWidth, H=innerHeight;
+  function resize(){ W=innerWidth; H=innerHeight; canvas.width=W; canvas.height=H; }
+  window.addEventListener('resize', resize); resize();
+
+  function now(){ return performance.now(); }
+  function pxFromNorm(p){ return {x:p.x*W, y:p.y*H}; }
+  function dist(x1,y1,x2,y2){ return Math.hypot(x1-x2,y1-y2); }
+  function clamp(v,lo,hi){ return Math.max(lo, Math.min(hi, v)); }
+  function setInfo(s){ infoEl.textContent=s; }
+
+  // ===== trial plan =====
+  function shuffle(a){
+    for(let i=a.length-1;i>0;i--){
+      const j=Math.floor(Math.random()*(i+1));
+      [a[i],a[j]]=[a[j],a[i]];
+    }
+    return a;
+  }
+  const baselinePlan = [
+    {instructed_direction:"left",  condition:"baseline", background_axis:"none"},
+    {instructed_direction:"right", condition:"baseline", background_axis:"none"},
+  ];
+  const regular = shuffle(["left","left","left","left","right","right","right","right"])
+    .map(d => ({instructed_direction:d, condition:"", background_axis:""})); // 你后期标记一致/不一致
+  const trialPlan = baselinePlan.concat(regular).map((t, idx)=>({
+    trialNo: idx+1,
+    instructed_direction: t.instructed_direction,
+    condition: t.condition,
+    background_axis: t.background_axis
+  }));
+
+  // ===== 数据 =====
+  const raw_points = [];
+  const trial_summary = [];
+
+  // ===== 状态 =====
+  let started=false;
+  let pid="";
+
+  let mode="idle"; // idle, fix_wait, holding, capture, export, exportOpen
+  let trialIndex=-1;
+
+  let instructed_direction="";
+  let condition="";
+  let background_axis="";
+
+  let isDown=false;
+  let anchorX=0, anchorY=0;
+  let curX=0, curY=0, curP=0;
+  let movedEnough=false;
+
+  let recording=false;
+  let pointsCount=0;
+  let cyclesDone=0;
+  let phase="toTarget";
+
+  let trialStartISO="", trialEndISO="";
+  let trialStartT=0;
+
+  let timer=null;
+  function stopTimer(){ if(timer){ clearInterval(timer); timer=null; } }
+  function startTimer(){ stopTimer(); timer=setInterval(sampleTick, 1000/SAMPLE_HZ); }
+
+  // ===== 绘制 =====
+  function clear(){ ctx.clearRect(0,0,W,H); }
+  function drawFix(){
+    clear();
+    ctx.fillStyle="#fff";
+    ctx.font="64px -apple-system,BlinkMacSystemFont,Arial";
+    ctx.textAlign="center"; ctx.textBaseline="middle";
+    ctx.fillText("＋", W/2, H/2);
+  }
+  function drawCaptureUI(){
+    clear();
+    // 十字
+    ctx.fillStyle="#fff";
+    ctx.font="64px -apple-system,BlinkMacSystemFont,Arial";
+    ctx.textAlign="center"; ctx.textBaseline="middle";
+    ctx.fillText("＋", W/2, H/2);
+
+    const C = pxFromNorm(CENTER_NORM);
+    const T = pxFromNorm(instructed_direction==="left" ? LEFT_TARGET_NORM : RIGHT_TARGET_NORM);
+    ctx.strokeStyle="rgba(255,255,255,0.9)";
+    ctx.lineWidth=4;
+    ctx.beginPath(); ctx.arc(C.x,C.y,TARGET_RADIUS_PX,0,Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(T.x,T.y,TARGET_RADIUS_PX,0,Math.PI*2); ctx.stroke();
+
+    ctx.fillStyle="rgba(255,255,255,0.9)";
+    ctx.font="22px -apple-system,BlinkMacSystemFont,Arial";
+    ctx.fillText(instructed_direction==="left" ? "←" : "→", W/2, H/2 - 90);
+  }
+
+  // ===== Trial 流程 =====
+  function beginTrial(){
+    trialIndex++;
+    if(trialIndex >= TOTAL_TRIALS){
+      mode="export";
+      stopTimer();
+      clear();
+      overlay.style.display="flex";
+      overlayText.textContent="全部完成 ✅\n点一下屏幕导出（复制两个CSV）";
+      setInfo("已完成\n点屏幕导出");
+      return;
+    }
+
+    const tp = trialPlan[trialIndex];
+    instructed_direction = tp.instructed_direction;
+    condition = tp.condition;
+    background_axis = tp.background_axis;
+
+    mode="fix_wait";
+    isDown=false;
+    recording=false;
+    movedEnough=false;
+    pointsCount=0;
+    cyclesDone=0;
+    phase="toTarget";
+
+    trialStartISO = new Date().toISOString();
+    trialStartT = now();
+
+    overlay.style.display="none";
+    drawFix();
+
+    const condShow = condition || "（后期标记）";
+    const bgShow = background_axis || "（后期标记）";
+    setInfo(
+      `pid: ${pid || "(空)"}\n`+
+      `Trial ${trialIndex+1}/${TOTAL_TRIALS}\n`+
+      `instructed_direction: ${instructed_direction}\n`+
+      `condition: ${condShow}\n`+
+      `background_axis: ${bgShow}\n`+
+      `按在十字附近开始`
+    );
+  }
+
+  function finishTrial(){
+    recording=false;
+    stopTimer();
+    trialEndISO = new Date().toISOString();
+
+    trial_summary.push({
+      pid,
+      trial: trialIndex+1,
+      condition,
+      instructed_direction,
+      background_axis,
+      startISO: trialStartISO,
+      endISO: trialEndISO,
+      duration_ms: Number((now()-trialStartT).toFixed(2)),
+      n_points: pointsCount,
+      cycles_target: CYCLES_PER_TRIAL,
+      cycles_done: cyclesDone
+    });
+
+    beginTrial();
+  }
+
+  // ===== 采样 tick =====
+  function sampleTick(){
+    if(!recording || !isDown) return;
+
+    if(!movedEnough){
+      const d = dist(curX,curY,anchorX,anchorY);
+      if(d <= MOVE_THRESHOLD_PX) return;
+
+      movedEnough=true;
+      mode="capture";
+      drawCaptureUI();
+      setInfo(
+        `pid: ${pid || "(空)"}\n`+
+        `Trial ${trialIndex+1}/${TOTAL_TRIALS}\n`+
+        `direction: ${instructed_direction}\n`+
+        `开始记录…`
+      );
+    }
+
+    const t = now() - trialStartT;
+    const x = clamp(curX,0,W);
+    const y = clamp(curY,0,H);
+    const p = curP || 0;
+
+    raw_points.push({
+      pid,
+      trial: trialIndex+1,
+      condition,
+      instructed_direction,
+      background_axis,
+      t_ms: Number(t.toFixed(3)),
+      x_px: Number(x.toFixed(3)),
+      y_px: Number(y.toFixed(3)),
+      x_norm: Number((x/W).toFixed(6)),
+      y_norm: Number((y/H).toFixed(6)),
+      pressure: Number(p.toFixed(4))
+    });
+
+    pointsCount++;
+
+    const C = pxFromNorm(CENTER_NORM);
+    const T = pxFromNorm(instructed_direction==="left" ? LEFT_TARGET_NORM : RIGHT_TARGET_NORM);
+    const inCenter = dist(x,y,C.x,C.y) <= TARGET_RADIUS_PX;
+    const inTarget = dist(x,y,T.x,T.y) <= TARGET_RADIUS_PX;
+
+    if(phase==="toTarget"){
+      if(inTarget) phase="toCenter";
+    } else {
+      if(inCenter){
+        cyclesDone++;
+        phase="toTarget";
+        if(cyclesDone >= CYCLES_PER_TRIAL){
+          if(pointsCount < MIN_POINTS){
+            recording=false; stopTimer();
+            mode="fix_wait";
+            movedEnough=false;
+            pointsCount=0; cyclesDone=0; phase="toTarget";
+            drawFix();
+            setInfo(`Trial ${trialIndex+1}/${TOTAL_TRIALS}\n点数太少，重来：按在十字附近开始`);
+            return;
+          }
+          finishTrial();
+          return;
+        }
+      }
+    }
+
+    setInfo(
+      `pid: ${pid || "(空)"}\n`+
+      `Trial ${trialIndex+1}/${TOTAL_TRIALS}\n`+
+      `direction: ${instructed_direction}\n`+
+      `cycles: ${cyclesDone}/${CYCLES_PER_TRIAL}\n`+
+      `phase: ${phase}`
+    );
+  }
+
+  // ===== 导出：复制面板 =====
+  function toCSV(rows){
+    if(!rows.length) return "";
+    const headers = Object.keys(rows[0]);
+    const esc = (v)=>{
+      const s=(v===null||v===undefined)?"":String(v);
+      return (/[,"\n]/.test(s)) ? `"${s.replaceAll('"','""')}"` : s;
+    };
+    return [headers.join(",")]
+      .concat(rows.map(r=>headers.map(h=>esc(r[h])).join(",")))
+      .join("\n");
+  }
+
+  function openExportOverlay(){
+    mode="exportOpen";
+    const rawCSV = toCSV(raw_points);
+    const sumCSV = toCSV(trial_summary);
+
+    const old=document.getElementById("exportOverlay");
+    if(old) old.remove();
+
+    const ov=document.createElement("div");
+    ov.id="exportOverlay";
+    ov.style.position="fixed";
+    ov.style.inset="0";
+    ov.style.zIndex="99999";
+    ov.style.background="rgba(0,0,0,0.96)";
+    ov.style.color="#fff";
+    ov.style.padding="14px";
+    ov.style.overflow="auto";
+    ov.style.fontFamily="monospace";
+    ov.style.userSelect="text";
+    ov.style.webkitUserSelect="text";
+
+    const title=document.createElement("div");
+    title.style.fontSize="18px";
+    title.style.marginBottom="10px";
+    title.textContent="导出（长按文本框→全选→复制到备忘录/微信/电脑）";
+    ov.appendChild(title);
+
+    const btn=document.createElement("button");
+    btn.textContent="关闭";
+    btn.style.fontSize="16px";
+    btn.style.padding="10px 12px";
+    btn.style.borderRadius="10px";
+    btn.style.border="0";
+    btn.onclick=()=>{ ov.remove(); mode="export"; };
+    ov.appendChild(btn);
+
+    const sec1=document.createElement("div");
+    sec1.style.margin="12px 0 6px";
+    sec1.style.fontSize="16px";
+    sec1.textContent="raw_points.csv";
+    ov.appendChild(sec1);
+
+    const ta1=document.createElement("textarea");
+    ta1.value=rawCSV;
+    ta1.style.width="100%";
+    ta1.style.height="260px";
+    ta1.style.fontSize="12px";
+    ov.appendChild(ta1);
+
+    const sec2=document.createElement("div");
+    sec2.style.margin="12px 0 6px";
+    sec2.style.fontSize="16px";
+    sec2.textContent="trial_summary.csv";
+    ov.appendChild(sec2);
+
+    const ta2=document.createElement("textarea");
+    ta2.value=sumCSV;
+    ta2.style.width="100%";
+    ta2.style.height="220px";
+    ta2.style.fontSize="12px";
+    ov.appendChild(ta2);
+
+    document.body.appendChild(ov);
+    ta1.focus();
+  }
+
+  // ===== 关键：开始/导出用 click（QQ最稳） =====
+  function tryStartOrExport(){
+    if(mode==="exportOpen") return;
+
+    if(!started){
+      started=true;
+      pid = (prompt("请输入 pid（可留空）","") || "").trim();
+      overlay.style.display="none";
+      beginTrial();
+      return;
+    }
+    if(mode==="export"){
+      openExportOverlay();
+    }
+  }
+
+  // click 负责开始/导出
+  document.addEventListener('click', (e)=>{
+    // capture/holding阶段不靠 click（避免误触）
+    if(mode==="holding" || mode==="capture") return;
+    tryStartOrExport();
+  });
+
+  // ===== 采集：pointer + touch 双保险 =====
+  function onDown(x,y,p){
+    if(mode!=="fix_wait") return;
+
+    if(dist(x,y,W/2,H/2) > START_RADIUS_PX){
+      setInfo(`Trial ${trialIndex+1}/${TOTAL_TRIALS}\n请按在中心十字附近（半径 ${START_RADIUS_PX}px）`);
+      return;
+    }
+
+    mode="holding";
+    isDown=true;
+    anchorX=x; anchorY=y;
+    curX=x; curY=y; curP=p||0;
+    movedEnough=false;
+
+    recording=true;
+    phase="toTarget";
+    cyclesDone=0;
+    pointsCount=0;
+
+    drawFix();
+    setInfo(`Trial ${trialIndex+1}/${TOTAL_TRIALS}\n已按下 ✅\n开始移动（超过 ${MOVE_THRESHOLD_PX}px 才开始记录）`);
+    startTimer();
+  }
+
+  function onMove(x,y,p){
+    if(!isDown) return;
+    curX=x; curY=y; curP=p||0;
+    if(mode==="capture") drawCaptureUI();
+  }
+
+  function onUp(){
+    if(mode==="holding" || mode==="capture"){
+      stopTimer();
+      recording=false;
+      isDown=false;
+      movedEnough=false;
+      pointsCount=0;
+      cyclesDone=0;
+      phase="toTarget";
+      mode="fix_wait";
+      drawFix();
+      setInfo(`Trial ${trialIndex+1}/${TOTAL_TRIALS}\n中途抬手，重来：按在十字附近开始`);
+    }
+  }
+
+  // pointer（QQ很多时候只给这个）
+  document.addEventListener('pointerdown', (e)=>{
+    if(mode==="exportOpen") return;
+    if(!started || mode==="export") return; // 开始/导出交给 click
+    if(mode==="fix_wait" || mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onDown(e.clientX, e.clientY, e.pressure||0);
+    }
+  }, {passive:false});
+
+  document.addEventListener('pointermove', (e)=>{
+    if(mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onMove(e.clientX, e.clientY, e.pressure||0);
+    }
+  }, {passive:false});
+
+  document.addEventListener('pointerup', (e)=>{
+    if(mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onUp();
+    }
+  }, {passive:false});
+
+  // touch（有就用）
+  function getTouch(e){
+    return (e.touches && e.touches[0]) ? e.touches[0]
+      : (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
+  }
+  document.addEventListener('touchstart', (e)=>{
+    const t=getTouch(e); if(!t) return;
+    if(mode==="exportOpen") return;
+    if(!started || mode==="export") return; // 开始/导出交给 click
+    if(mode==="fix_wait" || mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onDown(t.clientX, t.clientY, t.force||t.webkitForce||0);
+    }
+  }, {passive:false});
+
+  document.addEventListener('touchmove', (e)=>{
+    const t=getTouch(e); if(!t) return;
+    if(mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onMove(t.clientX, t.clientY, t.force||t.webkitForce||0);
+    }
+  }, {passive:false});
+
+  document.addEventListener('touchend', (e)=>{
+    if(mode==="holding" || mode==="capture"){
+      e.preventDefault();
+      onUp();
+    }
+  }, {passive:false});
+
+  // ===== 初始化 =====
+  drawFix();
+  setInfo("未开始\n点一下屏幕开始（会先问pid）");
+})();
+</script>
+</body>
+</html>
